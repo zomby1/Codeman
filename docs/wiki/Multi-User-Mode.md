@@ -458,9 +458,14 @@ out (`/oauth2/sign_out`) and in again.
   prompt or failure count, so anonymous requests can't probe passwords or lock out the
   password sign-in.
 - **When the proxy session expires**, API calls and the live-update stream get the proxy's
-  `401`. An open Codeman page then shows "No connection to the Codeman server" and does
-  not recover by itself: reload it to sign in again. The `rd=` return address is not
-  URL-encoded, so a query string with `&` loses everything after the first one.
+  `401`. An open Codeman page notices that, shows "Your sign-in has expired" and offers
+  **Sign in again**, which reloads the page so the proxy can sign the person in. The page
+  never reloads by itself, and the button asks first when unsent or unsaved text would be
+  lost. While the message shows, the page's routine background requests pause. If you sign
+  in again in another tab, the page clears the message when you return to it, and it checks
+  once a minute while it is in view. The page needs a proxy that answers its background
+  requests with a `401` or a redirect, as the example does. The `rd=` return address is not URL-encoded, so a query
+  string with `&` loses everything after the first one.
 - **`mustChangePassword` is ignored** for proxy sign-ins, since no Codeman password was
   used, and `GET /api/me` reports it as `false` for them. A person's own "Revoke all" and logout end Codeman cookies, not the proxy's
   session; sign out of the proxy at `/oauth2/sign_out`.

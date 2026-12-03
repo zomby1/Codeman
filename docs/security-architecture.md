@@ -728,14 +728,30 @@ peer (§3).
   when that path starts with the mount prefix, once more with the mount prefix removed.
   A match in either form is refused. The path as it arrives comes first, because under
   a mount named like a capability prefix (`/webview`) the literal mount is already gone.
-  Otherwise anonymous
-  requests through the proxy could probe passwords and fill the per‑IP bucket, which
-  behind the proxy is always `127.0.0.1`, locking out Basic sign‑in from loopback.
+  Otherwise an anonymous
+  request through the proxy that carries a Basic header could probe passwords, and its
+  wrong guesses would fill the per‑IP bucket, which behind the proxy is always
+  `127.0.0.1`, locking out Basic sign‑in from loopback. (A request with no
+  `Authorization` header is challenged without being counted, §2 step 4.)
   Without a proxy configured these paths keep the normal `401` challenge. One limit
   follows from the exemption being by prefix: a sandboxed frame's request that lands
   outside its prefix goes through the proxy's sign-in without a cookie and fails there,
   so the `Referer` form and the lost-frame recovery page (§10b) are not reachable for
   sandboxed frames behind the proxy.
+- **An ended proxy session is detected in the page.** The proxy does not re-check a
+  stream that is already open, so the page asks `GET /api/me` with `redirect: 'manual'`
+  when a request, the stream or the terminal socket fails, on return to the tab, and
+  when the person presses the retry button. Once the expiry shows, the page stops asking
+  on its own schedule: a failed request no longer asks, the periodic polls pause, queued
+  terminal input waits instead of being posted, and the chat view skips its reads.
+  Requests that the person starts, or that events on a live-update stream still open
+  start, still go out and are refused. The page asks again when a request succeeds, on
+  return to the tab, and once a minute while it is visible. A `401` counts as an expired
+  sign-in only on a page that `GET /api/me` reported as `viaTrustedProxy`; an opaque
+  redirect counts on every page, because Codeman never redirects that route. The probe
+  sends nothing the page's other requests do not send. The only action is a reload of
+  the page's own address, when the person presses the button: never by itself, and
+  never a navigation to an address taken from a response.
 - **The proxy's own session cookie.** A cookie-based proxy's session cookie is a sign-in
   for the whole site. Codeman does not know its name, and the web-tab relay forwards
   browser cookies (all but `codeman_session`) to a dashboard opened in trusted mode. The
