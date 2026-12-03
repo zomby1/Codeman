@@ -1009,6 +1009,19 @@ class CodemanApp {
     this._offlineRetryPending = false; // a user-triggered retry is in flight
     this._offlineUiTicker = null;
     this._lastOfflineUiKey = '';
+    // Expired proxy sign-in (CodemanSignInExpiry in constants.js). Set by a probe
+    // of GET /api/me, cleared only by a probe that answers 200; a reload is the
+    // way out. While set, the SSE and terminal-socket retries stop scheduling.
+    this._signInExpired = false;
+    this._signInProbeInFlight = false;
+    this._signInProbeToken = null; // the probe in flight; a late answer of an abandoned one is ignored
+    this._lastSignInProbeAt = null; // performance.now() of the last probe start (monotonic)
+    // A probe's 200 also says whether the page goes through the trusted proxy,
+    // for a page whose first GET /api/me (admin-ui.js boot) failed.
+    this._viaTrustedProxyFromProbe = false;
+    // Set by _persistReliableNow(): queued input that the last save could not
+    // keep for a reload (storage refused it, or over _reliableMaxBytes).
+    this._reliablePersistLossy = false;
 
     // Reliable, durable input delivery (replaces the old best-effort queue).
     // Every input byte is recorded with a stable clientId + a monotonic
@@ -1046,7 +1059,10 @@ class CodemanApp {
       // have run for minutes, and a wake/unlock is exactly when a stream
       // comes back zombie. Checking here is what makes recovery feel instant
       // instead of up to a full timeout late.
-      else this._checkSseStale();
+      else {
+        this._checkSseStale();
+        this._onPageVisibleForSignIn();
+      }
     });
 
     // Local echo overlay — DOM overlay positioned at the visible ❯ prompt
@@ -2353,6 +2369,16 @@ class CodemanApp {
     eventSource.close();
     // Clear any existing reconnect timeout before setting new one (prevents orphaned timeouts)
     this._clearTimer('sseReconnectTimeout');
+    // Retrying cannot fix an expired sign-in, and every attempt is one more
+    // request to the proxy: wait for the reload (or a probe answering 200).
+    if (this._signInExpired) {
+      this._nextSseRetryAt = null;
+      this._updateConnectionLossUi();
+      return;
+    }
+    // A proxy whose sign-in ended refuses the stream like a dead server would;
+    // the probe tells the two apart (throttled, so not every retry asks).
+    this._probeSignIn('sse');
     // Exponential backoff: 200ms, 500ms, 1s, 2s, 4s, ... up to 30s
     // Fast first retry (200ms) for server-restart case (COM deploy),
     // then ramp up for real network issues.
@@ -4294,6 +4320,12 @@ class CodemanApp {
       this._wsOutputGapSession = sessionId;
 
       const stillActive = this.activeSessionId === sessionId;
+      // A proxy whose sign-in ended refuses the socket's handshake while an open
+      // stream carries on; without this, a quiet page only finds out on the next
+      // request it makes (throttled, like every probe). Proxy pages only: without
+      // the proxy a failed stream or request still asks, and a socket drop alone
+      // (a restart, a ping timeout) is not worth a request.
+      if (plan.action !== 'give-up' && this._viaTrustedProxy()) this._probeSignIn('terminal socket');
       if (plan.action === 'give-up') {
         this._wsState = stillActive ? 'fallback' : 'disconnected';
         this._updateConnectionIndicator();
@@ -4305,6 +4337,8 @@ class CodemanApp {
           this._wsReconnectAttempts = (this._wsReconnectAttempts || 0) + 1;
           this._wsReconnectTimer = setTimeout(() => {
             this._wsReconnectTimer = null;
+            // Expired sign-in: stay down; a probe answering 200 re-arms it (retryConnection).
+            if (this._signInExpired) return;
             if (this.activeSessionId === sessionId) {
               this._connectWs(sessionId);
             }
@@ -4322,6 +4356,7 @@ class CodemanApp {
           this._wsReconnectAttempts = (this._wsReconnectAttempts || 0) + 1;
           this._wsReconnectTimer = setTimeout(() => {
             this._wsReconnectTimer = null;
+            if (this._signInExpired) return;
             if (this.activeSessionId === sessionId) {
               this._connectWs(sessionId);
             }
@@ -4898,9 +4933,12 @@ class CodemanApp {
       // Bound the persisted backlog. On extreme overflow keep the seq counters
       // (so future input stays monotonic and dedup-safe) but skip the payloads —
       // the in-memory queue still delivers; only cross-reload durability is lost.
-      const payload =
-        bytes > this._reliableMaxBytes ? { seqs } : { seqs, pending };
+      const overflow = bytes > this._reliableMaxBytes;
+      const payload = overflow ? { seqs } : { seqs, pending };
+      // Set before the write: a write that throws leaves the queue unsaved too.
+      this._reliablePersistLossy = bytes > 0;
       localStorage.setItem('codeman:pendingInput', JSON.stringify(payload));
+      this._reliablePersistLossy = overflow && bytes > 0;
     } catch {
       /* QuotaExceeded or disabled storage — in-memory delivery is unaffected */
     }
@@ -5145,6 +5183,8 @@ class CodemanApp {
       nextRetryAt: this._nextSseRetryAt,
       overlayDismissed: this._offlineOverlayDismissed,
       retryPending: this._offlineRetryPending,
+      signInExpired: this._signInExpired,
+      unsavedText: this._signInExpired && this._hasUnsentText(),
     });
 
     // The ticker drives both the countdown and the grace deadline; neither is
@@ -5153,11 +5193,15 @@ class CodemanApp {
     if (this._connDownSince === null) this._stopOfflineTicker();
     else this._startOfflineTicker();
 
-    const retryLabel = this._offlineRetryPending
-      ? 'Reconnecting…'
-      : state.retryInSec != null && state.retryInSec > 0
-        ? `Retrying in ${state.retryInSec}s`
-        : 'Retrying…';
+    const expired = state.kind === 'signin-expired';
+    const retryLabel = expired
+      ? state.detail
+      : this._offlineRetryPending
+        ? 'Reconnecting…'
+        : state.retryInSec != null && state.retryInSec > 0
+          ? `Retrying in ${state.retryInSec}s`
+          : 'Retrying…';
+    const actionLabel = expired ? 'Sign in again' : 'Retry now';
 
     // Called every second by the ticker, so skip the DOM writes when the rendered
     // result is unchanged (same reasoning as _updateConnectionIndicator).
@@ -5168,6 +5212,10 @@ class CodemanApp {
     banner.hidden = state.mode !== 'banner';
     overlay.hidden = state.mode !== 'overlay';
     document.body.classList.toggle('connection-lost', state.mode !== 'hidden');
+    for (const id of ['offlineBannerRetry', 'offlineOverlayRetry']) {
+      const btn = this.$(id);
+      if (btn) btn.textContent = actionLabel;
+    }
 
     if (state.mode === 'banner') {
       const text = this.$('offlineBannerText');
@@ -5182,7 +5230,7 @@ class CodemanApp {
       if (title) title.textContent = state.title;
       if (body) body.textContent = state.detail;
       if (host) host.textContent = location.host;
-      if (status) status.textContent = retryLabel;
+      if (status) status.textContent = expired ? '' : retryLabel;
     }
   }
 
@@ -5200,6 +5248,11 @@ class CodemanApp {
   /** Retry button on the banner/overlay: reconnect now instead of waiting out
    *  the backoff (capped at 30s, and the WS plan can give up entirely). */
   retryConnection() {
+    // The same button reads "Sign in again" while the sign-in has expired.
+    if (this._signInExpired) {
+      this.signInAgain();
+      return;
+    }
     this._offlineRetryPending = true;
     this._nextSseRetryAt = null;
     this.reconnectAttempts = 0;
@@ -5209,20 +5262,269 @@ class CodemanApp {
     this._updateConnectionLossUi();
     this.connectSSE();
     // The terminal socket does not always come back on its own (planWsReconnect
-    // 'give-up'), so the same button re-arms it. With the tile grid open the
-    // main socket is parked on purpose: re-arm the tiles' sockets instead.
-    if (this._tilesOwnTerminal?.()) {
-      for (const { tile } of this._tileGrid.tiles.values()) tile.reconnectNow();
-    } else if (this.activeSessionId && this._wsState !== 'connected') {
-      this._wsReconnectAttempts = 0;
-      this._connectWs(this.activeSessionId);
-    }
+    // 'give-up'), so the same button re-arms it.
+    this._rearmTerminalSockets();
     this._clearTimer('_offlineRetryTimer');
     this._offlineRetryTimer = setTimeout(() => {
       this._offlineRetryPending = false;
       this._lastOfflineUiKey = '';
       this._updateConnectionLossUi();
     }, 1500);
+    // The person asked: probe now, past the throttle.
+    this._probeSignIn('retry', { force: true });
+  }
+
+  /** Reopen the terminal socket(s) that are down. With the tile grid open the
+   *  main socket is parked on purpose: re-arm the tiles' sockets instead. The
+   *  split view's second terminal is a TerminalTile outside the grid, so it is
+   *  re-armed on its own. reconnectNow() leaves an open socket alone. */
+  _rearmTerminalSockets() {
+    if (this._tilesOwnTerminal?.()) {
+      for (const { tile } of this._tileGrid.tiles.values()) tile.reconnectNow();
+    } else if (this.activeSessionId && this._wsState !== 'connected') {
+      this._wsReconnectAttempts = 0;
+      this._connectWs(this.activeSessionId);
+    }
+    this._splitPane?.reconnectNow?.();
+  }
+
+  // ── Expired proxy sign-in ──────────────────────────────────────────────────
+  // Behind an authenticating proxy, the proxy's session can end while the page
+  // stays open. A page navigation would sign in again; fetch, EventSource and
+  // WebSocket cannot, so without this the page reports a lost server and
+  // retries forever. The decisions are pure (CodemanSignInExpiry in
+  // constants.js); these are the probe and the writers.
+
+  /** The page goes through the trusted proxy: GET /api/me said so, at boot or in a probe. */
+  _viaTrustedProxy() {
+    return !!window.__codemanUser?.viaTrustedProxy || this._viaTrustedProxyFromProbe;
+  }
+
+  /**
+   * Ask GET /api/me whether the sign-in still holds. One probe at a time, and at
+   * most one per PROBE_MIN_INTERVAL_MS unless `force` (the person pressed the
+   * button). The probe sends nothing the page's other requests do not send.
+   * Resolves to the classification, or undefined when skipped.
+   */
+  async _probeSignIn(reason, { force = false } = {}) {
+    const policy = window.CodemanSignInExpiry;
+    if (!policy || this._signInProbeInFlight) return undefined;
+    // Monotonic: a wall clock set back must not suppress probes until it catches up.
+    const startedAt = performance.now();
+    const last = this._lastSignInProbeAt;
+    if (!force && last != null && startedAt - last < policy.PROBE_MIN_INTERVAL_MS) return undefined;
+    this._lastSignInProbeAt = startedAt;
+    // A probe that never settles must not block every later one: abandon it at
+    // the deadline (abort, release the slot, ignore whatever it answers later).
+    const token = { timedOut: false };
+    this._signInProbeToken = token;
+    this._signInProbeInFlight = true;
+    const current = () => this._signInProbeToken === token;
+    const release = () => {
+      if (!current()) return;
+      this._signInProbeToken = null;
+      this._signInProbeInFlight = false;
+    };
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const deadline = setTimeout(() => {
+      token.timedOut = true;
+      release();
+      try {
+        controller?.abort();
+      } catch {
+        /* nothing to abort */
+      }
+    }, policy.PROBE_TIMEOUT_MS);
+    let outcome;
+    try {
+      const res = await fetch(CodemanBase.url('/api/me'), {
+        redirect: 'manual',
+        cache: 'no-store',
+        headers: { Accept: 'application/json' },
+        signal: controller?.signal,
+      });
+      const learned = res && res.status >= 200 && res.status < 300 ? await this._readProxyModeFrom(res) : false;
+      // Abandoned meanwhile (the deadline passed): a late answer, headers or
+      // body, changes nothing, not even what the page knows about the proxy.
+      if (!current()) return token.timedOut ? 'unreachable' : undefined;
+      if (learned) this._viaTrustedProxyFromProbe = true;
+      outcome = policy.classify({ type: res?.type, status: res?.status, viaTrustedProxy: this._viaTrustedProxy() });
+    } catch {
+      // Abandoned at the deadline (the abort lands here) or a real failure: a
+      // connection problem either way, never an expiry, and it changes no state.
+      outcome = policy.classify({ threw: true });
+    } finally {
+      clearTimeout(deadline);
+      release();
+    }
+    if (outcome === 'expired') this._onSignInExpired(reason);
+    else if (outcome === 'signed-in') this._onSignInConfirmed();
+    return outcome;
+  }
+
+  /** A probe's 2xx body is the identity: whether it came through the trusted proxy. Reads only. */
+  async _readProxyModeFrom(res) {
+    try {
+      const body = await res.json();
+      const me = body && typeof body === 'object' && 'data' in body ? body.data : body;
+      return !!(me && me.viaTrustedProxy === true);
+    } catch {
+      return false; // no JSON body: nothing learned
+    }
+  }
+
+  /**
+   * Called by the fetch wrapper (admin-ui.js) after every fetch. A failed or
+   * refused same-origin API call may mean the sign-in ended while the stream
+   * stayed open; ask once. The probe's own fetch is ignored here, so it cannot
+   * trigger itself.
+   */
+  _noteApiFetchOutcome(url, res, err) {
+    const policy = window.CodemanSignInExpiry;
+    if (!policy || this._signInProbeInFlight) return;
+    const probe = policy.shouldProbeAfterFetch({
+      sameOriginApi: this._isSameOriginApiUrl(url),
+      threw: !!err,
+      aborted: err?.name === 'AbortError',
+      status: res?.status,
+      type: res?.type,
+      viaTrustedProxy: this._viaTrustedProxy(),
+      signInExpired: this._signInExpired,
+    });
+    if (probe) this._probeSignIn('fetch');
+  }
+
+  _isSameOriginApiUrl(url) {
+    try {
+      const u = new URL(String(url), location.href);
+      return u.origin === location.origin && u.pathname.startsWith(`${CodemanBase.base || ''}/api/`);
+    } catch {
+      return false;
+    }
+  }
+
+  /** On return to a proxy page: ask once, since a background tab may have made no request. */
+  _onPageVisibleForSignIn() {
+    if (this._viaTrustedProxy() || this._signInExpired || this._connectionStatus !== 'connected') {
+      this._probeSignIn('visible');
+    }
+  }
+
+  /**
+   * Unsent or unsaved work a reload would lose. It drives the banner's wording
+   * and the confirm on "Sign in again". Each component that holds memory-only
+   * work is asked itself (prompts can hold secrets, so none of it is saved to
+   * make a reload possible):
+   * - the prompt composer's drafts (keyboard-accessory.js);
+   * - the CJK field and its stashed drafts (input-cjk.js);
+   * - the voice composer's transcript (voice-input.js);
+   * - a file open in the editor with unsaved changes (panels-ui.js);
+   * - the local-echo line typed but not yet sent;
+   * - queued terminal input the last save could not keep (_persistReliableNow).
+   * Behind those: the focused field, if it holds text; and a net, any visible
+   * text field that holds text, wherever the focus is (_isVisibleWorkField).
+   */
+  _hasUnsentText() {
+    const ask = (question) => {
+      try {
+        return !!question();
+      } catch {
+        return false; // a component that cannot answer is not known to hold work
+      }
+    };
+    return (
+      ask(() => typeof KeyboardAccessoryBar !== 'undefined' && KeyboardAccessoryBar.hasUnsentComposerText?.()) ||
+      ask(() => typeof CjkInput !== 'undefined' && CjkInput.hasUnsentText?.()) ||
+      ask(() => typeof VoiceInput !== 'undefined' && VoiceInput.hasUnsentText?.()) ||
+      ask(() => this.hasUnsavedFileEdits?.()) ||
+      !!this._localEchoOverlay?.pendingText ||
+      !!this._reliablePersistLossy ||
+      ask(() => this._isWorkFieldWithText(document.activeElement)) ||
+      ask(() => [...document.querySelectorAll('textarea, input, [contenteditable]')].some((el) => this._isVisibleWorkField(el)))
+    );
+  }
+
+  /**
+   * A field the person types work into that holds text: a textarea, a text-like
+   * input or a contenteditable. Not: the terminal's own helper textarea; fields
+   * whose component answers for them with its own notion of unsaved (the CJK
+   * field always holds a U+200B phantom, CjkInput answers; the file editor holds
+   * the file, hasUnsavedFileEdits() says whether it changed); a combobox (its
+   * text shows a selection, e.g. the toolbar's case picker always shows the
+   * selected case); and disabled or read-only fields.
+   */
+  _isWorkFieldWithText(el) {
+    if (!el || el.disabled || el.readOnly) return false;
+    if (el.classList?.contains('xterm-helper-textarea') || el.id === 'cjkInput') return false;
+    if (el.classList?.contains('file-preview-editor')) return false;
+    if (el.getAttribute?.('role') === 'combobox') return false;
+    const tag = String(el.tagName || '').toLowerCase();
+    if (tag === 'textarea') return !!el.value;
+    if (tag === 'input') {
+      const type = String(el.type || 'text').toLowerCase();
+      return ['text', 'search', 'url', 'email', 'tel', 'password'].includes(type) && !!el.value;
+    }
+    return !!el.isContentEditable && !!String(el.textContent || '').trim();
+  }
+
+  /** _isWorkFieldWithText, and rendered (not inside anything hidden). */
+  _isVisibleWorkField(el) {
+    if (!this._isWorkFieldWithText(el)) return false;
+    if (typeof el.checkVisibility === 'function') {
+      return el.checkVisibility({ checkVisibilityCSS: true, visibilityProperty: true });
+    }
+    return typeof el.getClientRects === 'function' && el.getClientRects().length > 0;
+  }
+
+  _onSignInExpired(reason) {
+    if (!this._signInExpired) console.warn(`[SignIn] the sign-in has expired (detected by: ${reason})`);
+    // Save the input queue now, so the banner can tell whether a reload keeps it.
+    this._persistReliableNow?.();
+    this._signInExpired = true;
+    this._clearTimer('sseReconnectTimeout');
+    this._nextSseRetryAt = null;
+    this._clearTimer('_wsReconnectTimer');
+    // The banner (or the overlay before any state has loaded), hidden tab or not:
+    // only the person's "Sign in again" reloads.
+    this._lastOfflineUiKey = '';
+    this._updateConnectionLossUi();
+  }
+
+  /**
+   * A probe answered 200: the sign-in holds after all. Re-arm what stopped, and
+   * only that: the common case is a stream that never dropped (a fetch noticed
+   * the expiry), and reopening a healthy stream would rebuild the whole page state.
+   */
+  _onSignInConfirmed() {
+    if (!this._signInExpired) return;
+    this._signInExpired = false;
+    this._lastOfflineUiKey = '';
+    if (!this.eventSource || this._connectionStatus !== 'connected') {
+      this.reconnectAttempts = 0;
+      this.connectSSE();
+    }
+    this._rearmTerminalSockets();
+    this._updateConnectionLossUi();
+  }
+
+  /**
+   * "Sign in again": a page navigation, which the proxy takes through its sign-in.
+   * The banner's wording about unsent text can be older than a draft typed since,
+   * so ask here, at the moment it matters.
+   */
+  signInAgain() {
+    this._persistReliableNow?.();
+    if (
+      this._hasUnsentText() &&
+      !window.confirm('Unsent or unsaved text is lost when the page reloads. Sign in again now?')
+    ) {
+      return;
+    }
+    this._reloadForSignIn();
+  }
+
+  _reloadForSignIn() {
+    location.reload();
   }
 
   /** "Show cached view": demote the blocking overlay to the banner for the rest

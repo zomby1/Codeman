@@ -91,11 +91,35 @@
     el.style.display = 'flex';
   }
 
-  // ── Fetch interceptor: surface PASSWORD_CHANGE_REQUIRED ───────────────────
+  // ── Fetch interceptor: surface PASSWORD_CHANGE_REQUIRED, and report each
+  //    outcome to the expired-sign-in check (app.js _noteApiFetchOutcome) ────
+  function noteOutcome(input, res, err) {
+    try {
+      // The URL actually requested: constants.js's wrapper, inside this one,
+      // prefixes the mount base path, and the check judges the effective URL.
+      const base = window.CodemanBase;
+      const url =
+        base && typeof base.fetchUrl === 'function'
+          ? base.fetchUrl(input)
+          : input && typeof input.url === 'string'
+            ? input.url
+            : String(input);
+      window.app?._noteApiFetchOutcome?.(url, res, err);
+    } catch {
+      /* the check must never break a request */
+    }
+  }
   function installInterceptor() {
     const orig = window.fetch;
     window.fetch = async function (...args) {
-      const res = await orig.apply(this, args);
+      let res;
+      try {
+        res = await orig.apply(this, args);
+      } catch (err) {
+        noteOutcome(args[0], null, err);
+        throw err;
+      }
+      noteOutcome(args[0], res, null);
       if (res.status === 403) {
         try {
           const clone = res.clone();

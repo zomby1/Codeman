@@ -818,6 +818,17 @@ const CjkInput = (() => {
       _autoGrow();
     },
 
+    /**
+     * Whether a page reload would lose text typed here: real text in the field
+     * (the phantom does not count) or a Send-on-Enter draft stashed for another
+     * session. Both live only in memory.
+     */
+    hasUnsentText() {
+      if (_textarea && _strip(String(_textarea.value || '')).length > 0) return true;
+      for (const draft of _drafts.values()) if (draft) return true;
+      return false;
+    },
+
     /** Forget a stashed draft when its session no longer exists. */
     discardDraft(sessionId) {
       _drafts.delete(sessionId);

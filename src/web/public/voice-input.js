@@ -1215,6 +1215,12 @@ const VoiceInput = {
     this._voiceSendOriginalOnclick = null;
   },
 
+  /** Whether the compose overlay holds a transcript not yet sent (a reload would lose it). */
+  hasUnsentText() {
+    const textarea = document.querySelector('.voice-compose-overlay .paste-textarea');
+    return !!(textarea && textarea.value.trim());
+  },
+
   /** Show an editable compose overlay so the user can review/edit before sending */
   _showComposeOverlay(text) {
     document.querySelector('.voice-compose-overlay')?.remove();

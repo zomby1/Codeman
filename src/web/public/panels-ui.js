@@ -5186,6 +5186,11 @@ Object.assign(CodemanApp.prototype, {
   // File Viewer edit mode (issue #212 — docs/file-viewer-edit-plan.md)
   // ═══════════════════════════════════════════════════════════════
 
+  /** Whether the file editor holds changes not yet saved (a reload would lose them). */
+  hasUnsavedFileEdits() {
+    return !!this.filePreviewEdit?.dirty;
+  },
+
   _resetFilePreviewEdit() {
     this.filePreviewEdit = null;
     this.filePreviewEditTarget = null;

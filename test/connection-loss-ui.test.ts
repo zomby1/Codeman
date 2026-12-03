@@ -28,11 +28,13 @@ type LossInput = {
   nextRetryAt?: number | null;
   overlayDismissed?: boolean;
   retryPending?: boolean;
+  signInExpired?: boolean;
+  unsavedText?: boolean;
 };
 
 type LossState = {
   mode: 'hidden' | 'banner' | 'overlay';
-  kind: 'connected' | 'connecting' | 'offline' | 'unreachable';
+  kind: 'connected' | 'connecting' | 'offline' | 'unreachable' | 'signin-expired';
   title: string;
   detail: string;
   retryInSec: number | null;
@@ -167,5 +169,62 @@ describe('connection-loss UI policy', () => {
   it('tolerates an empty input', () => {
     const { compute } = loadPolicy();
     expect(compute({}).mode).toBe('hidden');
+  });
+
+  describe('expired sign-in', () => {
+    it.each(['connected', 'connecting', 'reconnecting', 'disconnected'] as const)(
+      'outranks the transport state "%s", grace included: retrying cannot fix it',
+      (status) => {
+        const { compute } = loadPolicy();
+        // A stream the proxy no longer re-checks stays 'connected' while every request fails.
+        const state = compute({
+          isOnline: true,
+          status,
+          everLoaded: true,
+          downSince: T0,
+          now: T0,
+          signInExpired: true,
+        });
+        expect(state.mode).toBe('banner');
+        expect(state.kind).toBe('signin-expired');
+        expect(state.title).toBe('Your sign-in has expired');
+        expect(state.retryInSec).toBeNull();
+      }
+    );
+
+    it('is outranked by no network: a reload could not reach the sign-in either', () => {
+      const { compute } = loadPolicy();
+      expect(compute({ isOnline: false, status: 'connected', everLoaded: true, signInExpired: true }).kind).toBe(
+        'offline'
+      );
+      expect(compute({ isOnline: true, status: 'offline', everLoaded: true, signInExpired: true }).kind).toBe(
+        'offline'
+      );
+    });
+
+    it('uses the overlay before any state loaded, the banner after, and after "Show cached view"', () => {
+      const { compute } = loadPolicy();
+      const base = { isOnline: true, status: 'reconnecting' as const, now: T0, signInExpired: true };
+      expect(compute({ ...base, everLoaded: false }).mode).toBe('overlay');
+      expect(compute({ ...base, everLoaded: true }).mode).toBe('banner');
+      expect(compute({ ...base, everLoaded: false, overlayDismissed: true }).mode).toBe('banner');
+    });
+
+    it('says that the page reloads, and that unsent or unsaved text is lost when there is some; it promises nothing', () => {
+      const { compute } = loadPolicy();
+      const base = { isOnline: true, status: 'connected' as const, everLoaded: true, signInExpired: true };
+      expect(compute(base).detail).toBe('Signing in again reloads the page.');
+      expect(compute({ ...base, unsavedText: true }).detail).toBe(
+        'Signing in again reloads the page. Unsent or unsaved text is lost.'
+      );
+    });
+
+    it('changes nothing while not set', () => {
+      const { compute } = loadPolicy();
+      expect(compute({ isOnline: true, status: 'connected', everLoaded: true, signInExpired: false }).mode).toBe(
+        'hidden'
+      );
+      expect(compute({ isOnline: true, status: 'connected', everLoaded: true, unsavedText: true }).mode).toBe('hidden');
+    });
   });
 });

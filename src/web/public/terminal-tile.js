@@ -613,6 +613,9 @@
       const delay = plan.delayMs + Math.floor(Math.random() * 250); // jitter: tiles must not reconnect in lockstep
       this._reconnectTimer = setTimeout(() => {
         this._reconnectTimer = null;
+        // Expired sign-in: stay down; the app re-arms every tile (reconnectNow)
+        // once a probe answers 200.
+        if (global.app?._signInExpired) return;
         this._openSocket();
       }, delay);
     }

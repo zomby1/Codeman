@@ -1514,6 +1514,13 @@ const KeyboardAccessoryBar = {
     return true;
   },
 
+  /** Whether a reload would lose prompt text: a parked draft or the open composer's text. */
+  hasUnsentComposerText() {
+    for (const text of this._composerDrafts.values()) if (text) return true;
+    const open = this._composerOverlay?.querySelector?.('.prompt-composer-textarea');
+    return !!(open && open.value);
+  },
+
   /** Forget a draft when its target session no longer exists. */
   discardComposerDraft(sessionId) {
     this._composerDrafts.delete(sessionId);

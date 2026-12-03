@@ -52,7 +52,28 @@ const CodemanBase = (function () {
     if (path === base || path.startsWith(base + '/') || path.startsWith(base + '?')) return path;
     return base + path;
   }
-  return { base, url };
+  /**
+   * The URL the fetch wrapper below actually requests for `input`, as a string:
+   * for an observer wrapped AROUND it (admin-ui.js), which sees the caller's
+   * input, not the rewritten one. Mirrors the wrapper branch for branch.
+   */
+  function fetchUrl(input) {
+    if (typeof input === 'string') return url(input);
+    if (typeof Request !== 'undefined' && input instanceof Request) {
+      try {
+        const u = new URL(input.url);
+        if (u.origin === location.origin) {
+          const prefixed = url(u.pathname);
+          if (prefixed !== u.pathname) return u.origin + prefixed + u.search + u.hash;
+        }
+      } catch (_e) {
+        /* not a parseable URL: the wrapper passes it through too */
+      }
+      return input.url;
+    }
+    return String(input);
+  }
+  return { base, url, fetchUrl };
 })();
 if (typeof window !== 'undefined') window.CodemanBase = CodemanBase;
 
@@ -681,6 +702,8 @@ function computeConnectionLossUi(input) {
     nextRetryAt = null,
     overlayDismissed = false,
     retryPending = false,
+    signInExpired = false,
+    unsavedText = false,
   } = input || {};
 
   const hidden = { mode: 'hidden', kind: 'connected', title: '', detail: '', retryInSec: null };
@@ -688,6 +711,20 @@ function computeConnectionLossUi(input) {
   // The browser's own offline flag outranks the transport state: no network
   // means no reconnect is coming until it returns.
   const hardOffline = !isOnline || status === 'offline';
+  // An expired sign-in (see classifySignInProbe) outranks every transport state
+  // short of no network: a stream the proxy no longer re-checks can still be
+  // 'connected' while every request fails, and retrying cannot fix it, a sign-in can.
+  if (!hardOffline && signInExpired) {
+    return {
+      mode: everLoaded || overlayDismissed ? 'banner' : 'overlay',
+      kind: 'signin-expired',
+      title: 'Your sign-in has expired',
+      detail: unsavedText
+        ? 'Signing in again reloads the page. Unsent or unsaved text is lost.'
+        : 'Signing in again reloads the page.',
+      retryInSec: null,
+    };
+  }
   if (!hardOffline) {
     if (status === 'connected') return hidden;
     const downMs = downSince == null ? 0 : Math.max(0, now - downSince);
@@ -720,6 +757,55 @@ function computeConnectionLossUi(input) {
       'If you reach Codeman over Tailscale or a VPN, check that it is connected.',
     retryInSec,
   };
+}
+
+// Expired sign-in behind an authenticating proxy.
+//
+// When the proxy's session ends, the proxy answers background requests with a
+// 401 (or, if it still redirects them, with a redirect to its sign-in that a
+// fetch cannot follow) while a page navigation would sign in again. The page
+// asks GET /api/me with `redirect: 'manual'` and classifies the answer here.
+// Codeman never redirects that route, so an opaque redirect means something in
+// front of Codeman wants a sign-in, on any page. A 401 means the same only on a
+// page that loaded through the trusted proxy: without one, the browser resends
+// its cached Basic credentials, and a real 401 is the browser's own prompt.
+//
+// Pure: no DOM, no timers, no side effects.
+const SIGN_IN_PROBE_MIN_INTERVAL_MS = 3000;
+// A probe that has not answered by then is abandoned (aborted, its late answer
+// ignored) and counts as 'unreachable', never as 'expired'.
+const SIGN_IN_PROBE_TIMEOUT_MS = 10000;
+
+/** 'expired' | 'signed-in' | 'unreachable' | 'unknown' for one /api/me probe. */
+function classifySignInProbe(input) {
+  const { threw = false, type = '', status = 0, viaTrustedProxy = false } = input || {};
+  if (threw) return 'unreachable';
+  if (type === 'opaqueredirect') return 'expired';
+  if (status === 401 && viaTrustedProxy) return 'expired';
+  if (status >= 200 && status < 300) return 'signed-in';
+  return 'unknown';
+}
+
+/**
+ * Whether one same-origin fetch outcome is worth a probe. While the page shows
+ * the expired state, a request that succeeds asks too: the person may have
+ * signed in again in another window, and the probe's 200 clears the banner.
+ */
+function shouldProbeAfterFetch(input) {
+  const {
+    sameOriginApi = false,
+    threw = false,
+    aborted = false,
+    status = 0,
+    type = '',
+    viaTrustedProxy = false,
+    signInExpired = false,
+  } = input || {};
+  if (!sameOriginApi) return false;
+  if (threw) return !aborted;
+  if (type === 'opaqueredirect') return true;
+  if (signInExpired && status >= 200 && status < 300) return true;
+  return status === 401 && viaTrustedProxy;
 }
 
 // Session Options → Respawn → "Prompt cache": one sentence of the main
@@ -1637,6 +1723,12 @@ if (typeof window !== 'undefined') {
   window.CodemanConnectionLoss = {
     compute: computeConnectionLossUi,
     GRACE_MS: CONNECTION_LOSS_GRACE_MS,
+  };
+  window.CodemanSignInExpiry = {
+    classify: classifySignInProbe,
+    shouldProbeAfterFetch,
+    PROBE_MIN_INTERVAL_MS: SIGN_IN_PROBE_MIN_INTERVAL_MS,
+    PROBE_TIMEOUT_MS: SIGN_IN_PROBE_TIMEOUT_MS,
   };
   window.CodemanSseStale = {
     compute: computeSseStale,
