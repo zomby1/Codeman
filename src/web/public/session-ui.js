@@ -334,7 +334,10 @@ Object.assign(CodemanApp.prototype, {
   _startCasePickerRefresh() {
     void this.refreshCasePickerCases();
     if (this._casePickerRefreshTimer) return;
-    this._casePickerRefreshTimer = setInterval(() => void this.refreshCasePickerCases(), CASE_PICKER_REFRESH_MS);
+    // The timer pauses while the sign-in has expired: the proxy refuses it (app.js _onSignInExpired).
+    this._casePickerRefreshTimer = setInterval(() => {
+      if (!this._signInExpired) void this.refreshCasePickerCases();
+    }, CASE_PICKER_REFRESH_MS);
   },
 
   _stopCasePickerRefresh() {

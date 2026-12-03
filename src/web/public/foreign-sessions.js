@@ -104,7 +104,8 @@ Object.assign(CodemanApp.prototype, {
 
   /** One poll, and the one gate every poll passes: a hidden tab skips it, see @fileoverview. */
   _foreignPollTick() {
-    if (document.hidden) return;
+    // Paused while the sign-in has expired: the proxy refuses it (app.js _onSignInExpired).
+    if (document.hidden || this._signInExpired) return;
     // Local only: see @fileoverview. The wide scan never rides the timer.
     void this.loadForeignSessions();
   },

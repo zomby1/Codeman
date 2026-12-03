@@ -108,6 +108,8 @@ Object.assign(CodemanApp.prototype, {
    */
   _hostWakeTick({ periodic = false } = {}) {
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    // The timer pauses while the sign-in has expired: the proxy refuses it (app.js _onSignInExpired).
+    if (periodic && this._signInExpired) return;
     const sessionId = this.activeSessionId;
     const session = sessionId && this.sessions ? this.sessions.get(sessionId) : null;
     if (!sessionId || !session || !session.remote) {

@@ -35,6 +35,7 @@ type Policy = {
   }): boolean;
   PROBE_MIN_INTERVAL_MS: number;
   PROBE_TIMEOUT_MS: number;
+  RECHECK_INTERVAL_MS: number;
 };
 
 function loadPolicy(): Policy {
@@ -75,6 +76,13 @@ describe('shouldProbeAfterFetch', () => {
     [{ sameOriginApi: true, status: 200, signInExpired: true }, true, 'signed in again in another window?'],
     [{ sameOriginApi: true, status: 204, signInExpired: true }, true, ''],
     [{ sameOriginApi: true, status: 500, signInExpired: true }, false, ''],
+    [
+      { sameOriginApi: true, status: 401, viaTrustedProxy: true, signInExpired: true },
+      false,
+      'already shown: a refusal says nothing new',
+    ],
+    [{ sameOriginApi: true, status: 0, type: 'opaqueredirect', signInExpired: true }, false, ''],
+    [{ sameOriginApi: true, threw: true, signInExpired: true }, false, ''],
     [{ sameOriginApi: false, status: 200, signInExpired: true }, false, ''],
     [{ sameOriginApi: false, threw: true }, false, 'another origin, or not an API call'],
     [{ sameOriginApi: false, status: 401, viaTrustedProxy: true }, false, ''],
@@ -84,10 +92,11 @@ describe('shouldProbeAfterFetch', () => {
 });
 
 describe('CodemanSignInExpiry', () => {
-  it('a three-second probe throttle, and no reload decision of its own', () => {
+  it('a three-second probe throttle, a one-minute recheck, and no reload decision of its own', () => {
     expect(policy.PROBE_MIN_INTERVAL_MS).toBe(3000);
+    expect(policy.RECHECK_INTERVAL_MS).toBe(60000);
     expect(Object.keys(policy).sort()).toEqual(
-      ['PROBE_MIN_INTERVAL_MS', 'PROBE_TIMEOUT_MS', 'classify', 'shouldProbeAfterFetch'].sort()
+      ['PROBE_MIN_INTERVAL_MS', 'PROBE_TIMEOUT_MS', 'RECHECK_INTERVAL_MS', 'classify', 'shouldProbeAfterFetch'].sort()
     );
   });
 });
@@ -1111,9 +1120,185 @@ describe('an abandoned probe teaches nothing; the save marker recovers', () => {
   });
 });
 
+// ── While expired: no probe on a failure, the polls pause, one slow recheck ──
+
+describe('while expired, the page stands down', () => {
+  const ctxInterval = (appContext as unknown as { setInterval: ReturnType<typeof vi.fn> }).setInterval;
+  const ctxClearInterval = (appContext as unknown as { clearInterval: ReturnType<typeof vi.fn> }).clearInterval;
+
+  it.each([
+    ['a proxy 401', { status: 401, type: 'basic' }, null, false],
+    ['an opaque redirect', { status: 0, type: 'opaqueredirect' }, null, false],
+    ['a network error', null, new TypeError('Failed to fetch'), false],
+    ['a 2xx', { status: 200, type: 'basic' }, null, true],
+  ])('a request answered with %s probes: %s', (_what, res, err, probes) => {
+    const app = makeApp();
+    app._signInExpired = true;
+    app._probeSignIn = vi.fn();
+    app._noteApiFetchOutcome('/api/system/stats', res, err);
+    expect(app._probeSignIn).toHaveBeenCalledTimes(probes ? 1 : 0);
+  });
+
+  it('one slow recheck while expired, on a visible page only, gone once a probe answers 200', async () => {
+    ctxInterval.mockReset().mockReturnValue(4242);
+    ctxClearInterval.mockReset();
+    const app = makeApp();
+    app._signInRecheckTimer = null;
+    app._onSignInExpired('fetch');
+    app._onSignInExpired('fetch'); // a second detection adds no second timer
+    const calls = ctxInterval.mock.calls.filter(([, ms]) => ms === 60000);
+    expect(calls).toHaveLength(1);
+    expect(app._signInRecheckTimer).toBe(4242);
+    const tick = calls[0][0] as () => void;
+
+    doc.visibilityState = 'hidden';
+    tick();
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    doc.visibilityState = 'visible';
+    app.eventSource = { close: vi.fn() };
+    answer(200); // signed in again in another tab
+    tick();
+    await vi.waitFor(() => expect(app._signInExpired).toBe(false));
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(String(fetchSpy.mock.calls[0][0])).toMatch(/\/api\/me$/);
+    expect(ctxClearInterval).toHaveBeenCalledWith(4242);
+    expect(app._signInRecheckTimer).toBeNull();
+  });
+
+  it('the crash-diag beacon pauses while expired and resumes after', () => {
+    const beacon = vi.fn(() => true);
+    (appContext as unknown as { navigator: Record<string, unknown> }).navigator.sendBeacon = beacon;
+    const app = makeApp();
+    (appContext as unknown as { __beaconApp: App }).__beaconApp = app;
+    vm.runInContext('app = globalThis.__beaconApp;', appContext);
+    try {
+      app._signInExpired = true;
+      vm.runInContext('_crashDiagBeacon()', appContext);
+      expect(beacon).not.toHaveBeenCalled();
+      app._signInExpired = false;
+      vm.runInContext('_crashDiagBeacon()', appContext);
+      expect(beacon).toHaveBeenCalledTimes(1);
+      expect(String(beacon.mock.calls[0][0])).toMatch(/\/api\/crash-diag$/);
+    } finally {
+      vm.runInContext('app = undefined;', appContext);
+    }
+  });
+
+  /** One mixin file on a bare CodemanApp, its methods called on a plain object. */
+  function loadMixin(file: string, extra: Record<string, unknown> = {}) {
+    const timers: Array<() => void> = [];
+    const context = vm.createContext({
+      window: {},
+      document: {
+        hidden: false,
+        visibilityState: 'visible',
+        addEventListener: vi.fn(),
+        getElementById: () => ({ style: { display: '' } }),
+      },
+      console,
+      setInterval: vi.fn((fn: () => void) => {
+        timers.push(fn);
+        return timers.length;
+      }),
+      clearInterval: vi.fn(),
+      ...extra,
+    });
+    vm.runInContext(`class CodemanApp {}\n${read(file)}\nglobalThis.__P = CodemanApp.prototype;`, context);
+    const proto = (context as unknown as { __P: Record<string, (...a: unknown[]) => unknown> }).__P;
+    return { proto, timers };
+  }
+
+  it('system stats: no request while expired, one after', async () => {
+    const statsFetch = vi.fn(async () => ({ json: async () => ({ data: {} }) }));
+    const { proto } = loadMixin('panels-ui.js', { fetch: statsFetch });
+    const self = { _signInExpired: true, updateSystemStatsDisplay: vi.fn(), loadAppSettingsFromStorage: () => ({}) };
+    await proto.fetchSystemStats.call(self);
+    expect(statsFetch).not.toHaveBeenCalled();
+    self._signInExpired = false;
+    await proto.fetchSystemStats.call(self);
+    expect(statsFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('foreign sessions: the poll skips while expired', () => {
+    const { proto } = loadMixin('foreign-sessions.js');
+    const self = { _signInExpired: true, loadForeignSessions: vi.fn() };
+    proto._foreignPollTick.call(self);
+    expect(self.loadForeignSessions).not.toHaveBeenCalled();
+    self._signInExpired = false;
+    proto._foreignPollTick.call(self);
+    expect(self.loadForeignSessions).toHaveBeenCalledTimes(1);
+  });
+
+  it('git status: the tick skips while expired', () => {
+    const { proto } = loadMixin('git-status-ui.js');
+    const self = {
+      _signInExpired: true,
+      activeSessionId: 's1',
+      _gitStatusSessionId: 's1',
+      _gitStatusFetchedAt: 0,
+      refreshGitStatus: vi.fn(),
+    };
+    proto._gitStatusTick.call(self);
+    expect(self.refreshGitStatus).not.toHaveBeenCalled();
+    self._signInExpired = false;
+    proto._gitStatusTick.call(self);
+    expect(self.refreshGitStatus).toHaveBeenCalledTimes(1);
+  });
+
+  it('host wake: the timer skips while expired; a tab activation still asks', () => {
+    const { proto } = loadMixin('host-wake-ui.js');
+    const remote = { host: 'mac.test', label: 'Mac', wakeMac: 'aa:bb:cc:dd:ee:ff' };
+    const self: Record<string, unknown> = {
+      _signInExpired: true,
+      activeSessionId: 's1',
+      sessions: new Map([['s1', { remote }]]),
+      _hostWake: null,
+      _hostWakeState: () => ({}),
+      _renderHostWakeBanner: vi.fn(),
+      _pollHostReachability: vi.fn(),
+    };
+    proto._hostWakeTick.call(self, { periodic: true });
+    expect(self._pollHostReachability).not.toHaveBeenCalled();
+    proto._hostWakeTick.call(self, { periodic: false }); // the person switched to the tab
+    expect(self._pollHostReachability).toHaveBeenCalledTimes(1);
+    self._signInExpired = false;
+    proto._hostWakeTick.call(self, { periodic: true });
+    expect(self._pollHostReachability).toHaveBeenCalledTimes(2);
+  });
+
+  it('case picker: the refresh timer skips while expired; opening the picker still reads once', () => {
+    const { proto, timers } = loadMixin('session-ui.js');
+    const self = { _signInExpired: true, _casePickerRefreshTimer: null, refreshCasePickerCases: vi.fn() };
+    proto._startCasePickerRefresh.call(self);
+    expect(self.refreshCasePickerCases).toHaveBeenCalledTimes(1); // the opening read
+    timers[0]();
+    expect(self.refreshCasePickerCases).toHaveBeenCalledTimes(1);
+    self._signInExpired = false;
+    timers[0]();
+    expect(self.refreshCasePickerCases).toHaveBeenCalledTimes(2);
+  });
+
+  it('run summary: the auto-refresh skips while expired', () => {
+    const { proto, timers } = loadMixin('respawn-ui.js');
+    const self = {
+      _signInExpired: true,
+      runSummaryAutoRefreshTimer: null,
+      runSummarySessionId: 's1',
+      loadRunSummary: vi.fn(),
+    };
+    proto.startRunSummaryAutoRefresh.call(self);
+    timers[0]();
+    expect(self.loadRunSummary).not.toHaveBeenCalled();
+    self._signInExpired = false;
+    timers[0]();
+    expect(self.loadRunSummary).toHaveBeenCalledWith('s1');
+  });
+});
+
 // ── Recovery with the stream still open: the real methods together ──────────
 //
-// app.js and terminal-tile.js in one context;
+// app.js, terminal-tile.js, api-client.js and chat-view.js in one context;
 // the expiry and the recovery both come from real probes (_probeSignIn).
 
 describe('recovery while the stream stayed open (composed)', () => {
@@ -1134,7 +1319,7 @@ describe('recovery while the stream stayed open (composed)', () => {
   let savedWebSocket: unknown;
 
   beforeAll(() => {
-    for (const file of ['terminal-tile.js']) {
+    for (const file of ['terminal-tile.js', 'api-client.js', 'chat-view.js']) {
       vm.runInContext(read(file), appContext, { filename: file });
     }
   });
@@ -1169,6 +1354,7 @@ describe('recovery while the stream stayed open (composed)', () => {
     answer(200);
     expect(await app._probeSignIn('recheck')).toBe('signed-in');
   };
+  const urls = () => fetchSpy.mock.calls.map(([u]) => String(u));
 
   it('the split view’s second terminal, dropped while expired, reconnects on recovery; the healthy main socket and stream are left alone', async () => {
     const app = healthyPage();
@@ -1220,5 +1406,124 @@ describe('recovery while the stream stayed open (composed)', () => {
     });
     TerminalTile.prototype.reconnectNow.call(open);
     expect(open._openSocket).not.toHaveBeenCalled();
+  });
+
+  function chatPage() {
+    const app = healthyPage();
+    app._chatView = { sessionId: 's1', root: { hidden: false }, loading: false, reloadTimer: null };
+    app._chatViewRender = vi.fn();
+    app._chatViewRenderStatus = vi.fn();
+    return app;
+  }
+
+  it('the chat view sends nothing on transcript events while expired, and reads once on recovery with no further event', async () => {
+    const app = chatPage();
+    await expire(app);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    for (let i = 0; i < 5; i++) {
+      app._onChatViewTranscriptUpdate({ sessionId: 's1' }); // the open stream keeps delivering
+      vi.advanceTimersByTime(800);
+    }
+    app.onChatViewTurnEvent('s1', true, false); // the turn ends while expired
+    vi.advanceTimersByTime(800);
+    vi.useRealTimers();
+    expect(urls().filter((u) => u.includes('last-response'))).toHaveLength(0);
+
+    const before = fetchSpy.mock.calls.length;
+    answer(200); // the recheck's /api/me
+    answer(200, 'basic', { success: true, data: { messages: [{ role: 'assistant', text: 'done' }] } });
+    app._lastSignInProbeAt = null;
+    await app._probeSignIn('recheck');
+    await vi.waitFor(() => expect(app._chatViewRender).toHaveBeenCalledTimes(1));
+    const after = urls().slice(before);
+    expect(after[0]).toMatch(/\/api\/me$/);
+    expect(after.filter((u) => u.includes('last-response?context=full'))).toHaveLength(1);
+    expect(app.connectSSE).not.toHaveBeenCalled();
+    expect(app.eventSource.close).not.toHaveBeenCalled();
+  });
+
+  it('a read refused in flight across the expiry is read again after recovery', async () => {
+    const app = chatPage();
+    let release!: (r: Res) => void;
+    fetchSpy.mockReturnValueOnce(new Promise<Res>((r) => (release = r)));
+    app._chatViewFetch(); // started while signed in, still pending
+    await expire(app);
+    answer(200); // the recheck's /api/me
+    answer(200, 'basic', { success: true, data: { messages: [{ role: 'assistant', text: 'done' }] } });
+    app._lastSignInProbeAt = null;
+    await app._probeSignIn('recheck'); // recovery's read waits behind the pending one
+    release({ type: 'basic', status: 401, ok: false }); // the old read comes back refused
+    await vi.waitFor(() => expect(app._chatViewRender).toHaveBeenCalledTimes(1));
+    expect(urls().filter((u) => u.includes('last-response'))).toHaveLength(2);
+  });
+
+  it('recovery cancels a chat debounce still pending: one read, not two', async () => {
+    const app = chatPage();
+    await expire(app);
+    app._onChatViewTranscriptUpdate({ sessionId: 's1' }); // its 250 ms debounce is pending
+    answer(200);
+    answer(200, 'basic', { success: true, data: { messages: [] } });
+    await recover(app);
+    await vi.waitFor(() => expect(app._chatViewRender).toHaveBeenCalledTimes(1));
+    await new Promise((r) => setTimeout(r, 400)); // past the debounce
+    expect(urls().filter((u) => u.includes('last-response'))).toHaveLength(1);
+  });
+
+  it('recovery reads nothing for a chat view that is not showing', async () => {
+    const app = chatPage();
+    app._chatView.root.hidden = true;
+    await expire(app);
+    const before = fetchSpy.mock.calls.length;
+    await recover(app);
+    expect(
+      urls()
+        .slice(before)
+        .filter((u) => u.includes('last-response'))
+    ).toHaveLength(0);
+  });
+
+  const record = (data: string, seq: number) => ({ seq, data, sentAt: 0, tries: 0 });
+
+  it('queued input waits while expired (kept, saved, not posted) and goes out in order after recovery', async () => {
+    const app = healthyPage();
+    app._wsState = 'disconnected'; // no usable socket: the POST fallback would carry it
+    app._pendingDeliveries.set('s1', [record('ls', 1), record('\r', 2)]);
+    await expire(app);
+    const saved = JSON.parse(local.get('codeman:pendingInput')!);
+    expect(saved.pending.s1.map((r: { seq: number }) => r.seq)).toEqual([1, 2]);
+    const before = fetchSpy.mock.calls.length;
+    for (let i = 0; i < 5; i++) app._redeliverSweep();
+    await Promise.resolve();
+    expect(fetchSpy.mock.calls.length).toBe(before); // no refused POST every 2 s
+    expect(app._pendingDeliveries.get('s1')).toHaveLength(2);
+
+    await recover(app);
+    answer(200);
+    answer(200);
+    app._redeliverSweep(); // the sweep's next tick
+    await vi.waitFor(() => expect(app._pendingDeliveries.has('s1')).toBe(false));
+    const posts = fetchSpy.mock.calls.filter(([u]) => String(u).endsWith('/api/sessions/s1/input'));
+    expect(posts.map(([, init]) => JSON.parse((init as { body: string }).body).seq)).toEqual([1, 2]);
+  });
+
+  it('an expiry in the middle of a drain stops it after the frame in flight; the rest follows after recovery', async () => {
+    const app = healthyPage();
+    app._wsState = 'disconnected';
+    app._pendingDeliveries.set('s1', [record('ls', 1), record('\r', 2)]);
+    let release!: (r: Res) => void;
+    fetchSpy.mockReturnValueOnce(new Promise<Res>((r) => (release = r)));
+    app._drainSession('s1'); // frame 1 is in flight
+    app._onSignInExpired('fetch'); // a probe elsewhere finds the expiry meanwhile
+    release({ type: 'basic', status: 200, ok: true });
+    await vi.waitFor(() => expect(app._postDraining.has('s1')).toBe(false));
+    expect(app._pendingDeliveries.get('s1')!.map((r: { seq: number }) => r.seq)).toEqual([2]);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    await recover(app);
+    answer(200);
+    app._redeliverSweep();
+    await vi.waitFor(() => expect(app._pendingDeliveries.has('s1')).toBe(false));
+    const posts = fetchSpy.mock.calls.filter(([u]) => String(u).endsWith('/api/sessions/s1/input'));
+    expect(posts.map(([, init]) => JSON.parse((init as { body: string }).body).seq)).toEqual([1, 2]);
   });
 });

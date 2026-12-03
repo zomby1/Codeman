@@ -951,7 +951,8 @@ Object.assign(CodemanApp.prototype, {
   startRunSummaryAutoRefresh() {
     if (this.runSummaryAutoRefreshTimer) return;
     this.runSummaryAutoRefreshTimer = setInterval(() => {
-      if (this.runSummarySessionId) {
+      // Paused while the sign-in has expired: the proxy refuses it (app.js _onSignInExpired).
+      if (this.runSummarySessionId && !this._signInExpired) {
         this.loadRunSummary(this.runSummarySessionId);
       }
     }, 5000); // Refresh every 5 seconds

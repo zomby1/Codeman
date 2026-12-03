@@ -490,6 +490,9 @@ Object.assign(CodemanApp.prototype, {
   async _chatViewFetch() {
     const view = this._chatView;
     if (!view || !view.sessionId || !this._chatViewShowing()) return;
+    // Skipped while the sign-in has expired: during a turn its events come as
+    // often as a poll, and the proxy refuses the read. Recovery reads once (app.js).
+    if (this._signInExpired) return;
     if (view.loading) {
       view.reloadAgain = true;
       return;

@@ -6803,6 +6803,8 @@ Object.assign(CodemanApp.prototype, {
     // Skip polling when system stats display is hidden
     const statsEl = document.getElementById('headerSystemStats');
     if (!statsEl || statsEl.style.display === 'none') return;
+    // Paused while the sign-in has expired: the proxy refuses it (app.js _onSignInExpired).
+    if (this._signInExpired) return;
     // One request at a time: the poll fires every 2 s, and a slow answer (a cold WSL sampler, a hung
     // server) must not pile up requests behind it.
     if (this._systemStatsPending) return;

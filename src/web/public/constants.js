@@ -775,6 +775,10 @@ const SIGN_IN_PROBE_MIN_INTERVAL_MS = 3000;
 // A probe that has not answered by then is abandoned (aborted, its late answer
 // ignored) and counts as 'unreachable', never as 'expired'.
 const SIGN_IN_PROBE_TIMEOUT_MS = 10000;
+// While the sign-in has expired, a failed request starts no probe and the
+// page's polls stand down, so a visible page asks once per this interval
+// whether the person signed in again (in another tab, say).
+const SIGN_IN_RECHECK_INTERVAL_MS = 60000;
 
 /** 'expired' | 'signed-in' | 'unreachable' | 'unknown' for one /api/me probe. */
 function classifySignInProbe(input) {
@@ -788,8 +792,9 @@ function classifySignInProbe(input) {
 
 /**
  * Whether one same-origin fetch outcome is worth a probe. While the page shows
- * the expired state, a request that succeeds asks too: the person may have
- * signed in again in another window, and the probe's 200 clears the banner.
+ * the expired state, only a request that succeeds asks: the person may have
+ * signed in again in another window, and the probe's 200 clears the banner. A
+ * failure then says nothing new, so it asks nothing.
  */
 function shouldProbeAfterFetch(input) {
   const {
@@ -802,9 +807,9 @@ function shouldProbeAfterFetch(input) {
     signInExpired = false,
   } = input || {};
   if (!sameOriginApi) return false;
+  if (signInExpired) return !threw && status >= 200 && status < 300;
   if (threw) return !aborted;
   if (type === 'opaqueredirect') return true;
-  if (signInExpired && status >= 200 && status < 300) return true;
   return status === 401 && viaTrustedProxy;
 }
 
@@ -1729,6 +1734,7 @@ if (typeof window !== 'undefined') {
     shouldProbeAfterFetch,
     PROBE_MIN_INTERVAL_MS: SIGN_IN_PROBE_MIN_INTERVAL_MS,
     PROBE_TIMEOUT_MS: SIGN_IN_PROBE_TIMEOUT_MS,
+    RECHECK_INTERVAL_MS: SIGN_IN_RECHECK_INTERVAL_MS,
   };
   window.CodemanSseStale = {
     compute: computeSseStale,

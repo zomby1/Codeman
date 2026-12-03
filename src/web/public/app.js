@@ -103,6 +103,10 @@ _crashDiag.log('PAGE LOAD');
 // Heartbeat: send breadcrumbs to server every 2s so they survive tab freezes.
 function _crashDiagBeacon() {
   try {
+    // Not while the sign-in has expired: the proxy refuses it. The trail stays in
+    // localStorage: after "Sign in again" the reloaded page tries the `-prev`
+    // beacon above, and a sign-in without a reload sends it at the next tick.
+    if (typeof app !== 'undefined' && app?._signInExpired) return;
     if (_crashDiag._entries.length > 0) {
       navigator.sendBeacon(CodemanBase.url('/api/crash-diag'), JSON.stringify({ data: _crashDiag._entries.join('\n'), id: _crashDiag._pageId }));
     }
@@ -1016,6 +1020,7 @@ class CodemanApp {
     this._signInProbeInFlight = false;
     this._signInProbeToken = null; // the probe in flight; a late answer of an abandoned one is ignored
     this._lastSignInProbeAt = null; // performance.now() of the last probe start (monotonic)
+    this._signInRecheckTimer = null; // the slow probe while expired (_onSignInExpired)
     // A probe's 200 also says whether the page goes through the trusted proxy,
     // for a page whose first GET /api/me (admin-ui.js boot) failed.
     this._viaTrustedProxyFromProbe = false;
@@ -4660,6 +4665,10 @@ class CodemanApp {
         for (;;) {
           const cur = this._pendingDeliveries.get(sessionId);
           if (!cur || cur.length === 0) break;
+          // Not while the sign-in has expired (before the first POST, or found
+          // mid-drain): the proxy refuses them all. The queue stays as it is,
+          // persisted and in order, and the sweep drains it once the state clears.
+          if (this._signInExpired) break;
           // If the WebSocket came back mid-drain, yield to it (the acked stream)
           // so we don't redundantly re-POST what onopen is already re-sending.
           if (this._inputSocketFor(sessionId)) {
@@ -5484,6 +5493,15 @@ class CodemanApp {
     this._clearTimer('sseReconnectTimeout');
     this._nextSseRetryAt = null;
     this._clearTimer('_wsReconnectTimer');
+    // The page's polls stand down and a failed request no longer probes, so this
+    // slow probe (visible page only) notices a sign-in made in another tab. A 2xx
+    // on any request, and the return to the tab, still probe at once.
+    const policy = window.CodemanSignInExpiry;
+    if (policy && !this._signInRecheckTimer) {
+      this._signInRecheckTimer = setInterval(() => {
+        if (document.visibilityState === 'visible') this._probeSignIn('recheck');
+      }, policy.RECHECK_INTERVAL_MS);
+    }
     // The banner (or the overlay before any state has loaded), hidden tab or not:
     // only the person's "Sign in again" reloads.
     this._lastOfflineUiKey = '';
@@ -5498,12 +5516,17 @@ class CodemanApp {
   _onSignInConfirmed() {
     if (!this._signInExpired) return;
     this._signInExpired = false;
+    if (this._signInRecheckTimer) clearInterval(this._signInRecheckTimer);
+    this._signInRecheckTimer = null;
     this._lastOfflineUiKey = '';
     if (!this.eventSource || this._connectionStatus !== 'connected') {
       this.reconnectAttempts = 0;
       this.connectSSE();
     }
     this._rearmTerminalSockets();
+    // The chat view skipped its reads while expired (_chatViewFetch): read once
+    // now, as a stream reconnect does (a no-op while Chat is not showing).
+    this._chatViewReload?.({ immediate: true });
     this._updateConnectionLossUi();
   }
 

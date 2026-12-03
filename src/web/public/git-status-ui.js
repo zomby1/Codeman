@@ -88,7 +88,8 @@ Object.assign(CodemanApp.prototype, {
   },
 
   _gitStatusTick() {
-    if (document.hidden) return;
+    // Paused while the sign-in has expired: the proxy refuses it (app.js _onSignInExpired).
+    if (document.hidden || this._signInExpired) return;
     const sid = this.activeSessionId || null;
     if (sid !== this._gitStatusSessionId) {
       // The active session changed (or the first one opened): show nothing stale, read now.
