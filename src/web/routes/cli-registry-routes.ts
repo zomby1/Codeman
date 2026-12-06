@@ -41,6 +41,8 @@ import type { CliEntry } from '../../config/cli-registry/types.js';
 import { CliCustomEntrySchema, CliEnableSchema } from '../schemas.js';
 import { appendAdminAudit } from '../admin-audit.js';
 import { isCliEntryInstalled, probeStockCliAvailability } from '../../utils/cli-installed-probes.js';
+import { settleCliLoginShellLookupsWithOneRetry } from '../../utils/cli-executable-resolver.js';
+import { settleCliForMode } from '../../utils/cli-resolver.js';
 import {
   CLI_INSTALL_TIMEOUT_MS,
   forgetResolvedCli,
@@ -195,6 +197,19 @@ function nextOrder(): number {
   return (orders.length ? Math.max(...orders) : 0) + 10;
 }
 
+/**
+ * The end of an install or a custom-entry create or update: after `forgetResolvedCli`, ask
+ * through the registry (a binary without a hint is then requested too) and wait for the
+ * login-shell refresh of these binaries, retried once if it failed as a whole
+ * (cli-executable-resolver.ts). Each wait is bounded on its own. Nothing is launched after it,
+ * and when the refresh completed in time, whatever the person does after the response sees the
+ * refreshed answer; otherwise the previous answer stays in use.
+ */
+async function settleAfterInvalidation(id: string, binaries: readonly string[]): Promise<void> {
+  await settleCliForMode(id);
+  await settleCliLoginShellLookupsWithOneRetry(binaries);
+}
+
 export function registerCliRegistryRoutes(app: FastifyInstance): void {
   // ---- Phase 2: read ----------------------------------------------------
   // GET /api/clis — every registry entry, disabled ones included (this is an
@@ -212,6 +227,9 @@ export function registerCliRegistryRoutes(app: FastifyInstance): void {
     if (isMultiUserMode() && !isAdmin(req)) {
       return { success: true, data: [] };
     }
+    // Settings is where a person looks right after an install, an edit of a custom entry or an
+    // agent installed by hand: the waiting form (asks, waits for the login-shell lookup that
+    // left, asks again), so one fetch shows a CLI only the login shell finds.
     const stockAvailability = await probeStockCliAvailability();
     const data = listClis().map((entry) => ({
       id: entry.id as string,
@@ -324,6 +342,8 @@ export function registerCliRegistryRoutes(app: FastifyInstance): void {
           : result.output.slice(-1000).trim() || 'no output';
         return createErrorResponse(ApiErrorCode.OPERATION_FAILED, `Installing "${id}" failed: ${detail}`);
       }
+      // Logged and checked first: only a successful install waits for the lookup it changed.
+      await settleAfterInvalidation(id, entry.discovery.binaries);
       return { success: true, data: { id, code: result.code, output: result.output.slice(-4000) } };
     }
   );
@@ -372,6 +392,7 @@ export function registerCliRegistryRoutes(app: FastifyInstance): void {
     // A resolver may already exist for this id (a same-named entry deleted earlier in
     // this process) and would keep probing that entry's binaries.
     forgetResolvedCli(body.id, body.binaries);
+    await settleAfterInvalidation(body.id, body.binaries);
     return outcome;
   });
 
@@ -419,6 +440,7 @@ export function registerCliRegistryRoutes(app: FastifyInstance): void {
     // The generic resolver captured the OLD binaries when first built; without this a
     // session spawn kept launching the previous binary until a restart.
     forgetResolvedCli(id, [...previousBinaries, ...body.binaries]);
+    await settleAfterInvalidation(id, [...previousBinaries, ...body.binaries]);
     return outcome;
   });
 

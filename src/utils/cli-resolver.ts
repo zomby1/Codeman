@@ -33,11 +33,12 @@ import { join } from 'node:path';
 import { EXEC_TIMEOUT_MS } from '../config/exec-timeout.js';
 import { compileVersionRegex, MAX_VERSION_OUTPUT } from '../config/cli-registry/patterns.js';
 import { getCli, resolveInstallCommandForPlatform } from '../config/cli-registry/registry.js';
-import { getClaudeCliVersion } from './claude-cli-resolver.js';
+import { findClaudeDir, getClaudeCliVersion } from './claude-cli-resolver.js';
 import type { CliEntry } from '../config/cli-registry/types.js';
 import {
   createCliExecutableResolver,
   formatCliNotFoundMessage,
+  askAndSettleCliLookup,
   type CliExecutableResolver,
   type CliResolverHost,
 } from './cli-executable-resolver.js';
@@ -202,6 +203,27 @@ export function invalidateCliResolverCache(id?: string): void {
 /** The directory containing this CLI's binary, or null when it cannot be found. */
 export function resolveCliBinDir(id: string): string | null {
   return resolverFor(id)?.resolveDir() ?? null;
+}
+
+/**
+ * Run's wait (the gate in cli-launcher.ts wherever it is called: the session routes for a mode it
+ * pre-flights and the scheduler for a launcher-profile CLI; and the session routes themselves for
+ * a local launch of a mode it does not), and the end of a route that invalidates: the waiting
+ * form of `askAndSettleCliLookup`
+ * (cli-executable-resolver.ts), asked through the resolvers the launch reads. That is this
+ * registry's, and, for an entry whose version goes to Claude's own probe
+ * (`retryOnTransientFailure`, as in `resolveSessionCliVersion` below), Claude's per-CLI one.
+ * Returns at once when found, when the entry declares no binary, and when the resolvers are
+ * still inside their backoff with no lookup of those binaries pending.
+ */
+export async function settleCliForMode(id: string): Promise<void> {
+  const entry = getCli(id);
+  if (!entry || entry.discovery.binaries.length === 0) return;
+  const viaClaudeProbe = entry.discovery.version?.retryOnTransientFailure === true;
+  await askAndSettleCliLookup(entry.discovery.binaries, () => {
+    const found = resolveCliBinDir(id) !== null;
+    return (viaClaudeProbe ? findClaudeDir() !== null : true) && found;
+  });
 }
 
 /** Is this CLI's binary present? Note: for a launcher CLI this is NOT the same as runnable. */

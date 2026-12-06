@@ -18,12 +18,15 @@
  * @module utils/cli-launcher
  */
 
-import { isDeepSeekRunnable, resolveDefaultDeepSeekProfile } from './deepseek-cli-resolver.js';
+import { askAndSettleCliLookup } from './cli-executable-resolver.js';
+import { isDeepSeekAvailable, isDeepSeekRunnable, resolveDefaultDeepSeekProfile } from './deepseek-cli-resolver.js';
 import { getCli } from '../config/cli-registry/registry.js';
 import type { CliEntry } from '../config/cli-registry/types.js';
-import { missingCliMessage, resolveCliBinDir } from './cli-resolver.js';
+import { missingCliMessage, resolveCliBinDir, settleCliForMode } from './cli-resolver.js';
 
 interface LauncherProfile {
+  /** The waiting form for the launcher's own resolver (cli-executable-resolver.ts), before a launch. */
+  settle(): Promise<void>;
   /** Is the launcher usable, given that its binary resolved? */
   isRunnable(): boolean;
   /** The target to launch when the caller named none, or null when there is none. */
@@ -41,6 +44,8 @@ const LAUNCHER_PROFILES: Record<string, LauncherProfile> = {
   // door is always third-party: a perfectly-installed dsh with no TUI profile is installed
   // but NOT runnable, and the two questions have genuinely different answers.
   'deepseek-profile': {
+    // Asked through DeepSeek's own resolver, the one its launch error reads.
+    settle: () => askAndSettleCliLookup(['dsh'], isDeepSeekAvailable),
     isRunnable: isDeepSeekRunnable,
     defaultTarget: resolveDefaultDeepSeekProfile,
     // Three distinct, actionable messages (binary missing / no pane-capable profile /
@@ -67,11 +72,15 @@ const LAUNCHER_PROFILES: Record<string, LauncherProfile> = {
 export async function resolveCliLaunchError(mode: string, rawConfig?: Record<string, unknown>): Promise<string | null> {
   const entry = getCli(mode);
   if (!entry) return null;
+  // "Check just that tool when the person asks for it": a CLI only the login shell knows must
+  // not fail its first Run because the shared lookup has not answered yet.
+  await settleCliForMode(mode);
 
   const profileName = entry.discovery.launcherProfile;
   if (profileName !== undefined) {
     const profile = LAUNCHER_PROFILES[profileName];
     if (!profile) return `${entry.label} is not runnable: its launcher profile is unavailable in this build.`;
+    await profile.settle(); // the profile reads its own resolver, a separate instance
     const targetParam = entry.discovery.launcherTargetParam;
     const requested = targetParam ? rawConfig?.[targetParam] : undefined;
     return profile.launchError(typeof requested === 'string' ? requested : undefined);

@@ -141,6 +141,7 @@ import { clampEnvOverridesForOwner } from '../../session-env-clamp.js';
 import { enabledClis, getCli } from '../../config/cli-registry/registry.js';
 import type { AgentSkillDir, CliEntry, NewlineSequence } from '../../config/cli-registry/types.js';
 import { resolveCliLaunchError } from '../../utils/cli-launcher.js';
+import { settleCliForMode } from '../../utils/cli-resolver.js';
 import { applyLaunchDefaults } from '../launch-defaults.js';
 import { legacyConfigForMode } from '../../session-cli-registry-bridge.js';
 import { isMultiUserMode } from '../../config/multiuser.js';
@@ -1392,6 +1393,12 @@ export function registerSessionRoutes(
       if (cliLaunchError) {
         return createErrorResponse(ApiErrorCode.OPERATION_FAILED, cliLaunchError);
       }
+    } else if (!remote) {
+      // Not pre-flighted, but a local Run still waits (bounded) for a login-shell lookup of its
+      // binary that this ask leaves pending (cli-executable-resolver.ts), before any session
+      // exists. A missing binary still fails where it always did, in tmux-manager. An attach to a
+      // remote host needs no local binary, so it does not wait.
+      await settleCliForMode(requestedMode);
     }
 
     // Approval hook module (omp): after the pre-flight, like the agent skill below, so a
@@ -4493,6 +4500,9 @@ export function registerSessionRoutes(
         if (qsLaunchError) {
           return createErrorResponse(ApiErrorCode.OPERATION_FAILED, qsLaunchError);
         }
+      } else {
+        // As in POST /api/sessions: the wait without the pre-flight, before any session exists.
+        await settleCliForMode(mode);
       }
 
       // Resolve case path: check linked-cases registry first, then fall back to CASES_DIR.

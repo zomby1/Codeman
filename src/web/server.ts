@@ -83,7 +83,12 @@ import { attachmentRegistry, buildFileThumbnailRoute, registerExternalAttachment
 import { folderAllowedForUser, folderGrants } from '../folder-listing.js';
 import { isOutsideWorktreeRootRefused, loadAttachmentGuardConfig } from '../config/attachment-guard.js';
 import { getCli, enabledClis, listClis } from '../config/cli-registry/registry.js';
-import { isCliEntryInstalled, probeStockCliAvailability } from '../utils/cli-installed-probes.js';
+import {
+  isCliEntryInstalled,
+  probeStockCliAvailabilityForDisplay,
+  startCliAvailabilityLookup,
+} from '../utils/cli-installed-probes.js';
+import { stopCliLoginShellLookups } from '../utils/cli-executable-resolver.js';
 import { readCustomModelHosts, resolveCustomModelContextLength } from '../custom-model-hosts.js';
 import {
   applyCustomModelInjection,
@@ -633,6 +638,8 @@ export class WebServer extends EventEmitter {
   private readonly allowUnauthenticatedTunnel: boolean;
   private _pasteImageGcStop: (() => void) | null = null;
   private _eventLoopMonitor: EventLoopMonitorHandle | null = null;
+  /** Set by stop(): a start() still waiting for the start-up CLI lookup goes no further. */
+  private _stopRequested = false;
   /** Opt-in hooks-only listener on the docker bridge gateway (CODEMAN_DOCKER_BRIDGE_HOOKS). */
   private _dockerBridgeServer: import('node:http').Server | import('node:https').Server | null = null;
   private teamWatcherHandlers: {
@@ -2078,8 +2085,12 @@ export class WebServer extends EventEmitter {
     // for UI gating they buy nothing: every resolver memoizes its PATH probe on
     // the server, so a fetch is exactly as stale as an injected value, while
     // costing a round trip each time the dropdown opens and leaving the welcome
-    // buttons to flicker in after paint. Installing a CLI later needs a server
-    // restart either way. Memoized probes also make this cheap per render.
+    // buttons to flicker in after paint. Memoized probes also make this cheap per
+    // render, and none of them runs a login shell on this stack
+    // (cli-executable-resolver.ts): a CLI only the login shell finds is looked up in the
+    // background, so one installed while the server runs shows on the page load after
+    // the one that started its lookup. The server finished the first lookup before it
+    // listened, so this render never waits.
     //
     // Solo popups skip it: no settings modal, no welcome screen, no run menu.
     if (!soloSessionId) {
@@ -2088,8 +2099,10 @@ export class WebServer extends EventEmitter {
           import('../utils/deepseek-cli-resolver.js'),
           import('../utils/cloudflared-resolver.js'),
           import('../git-clone.js'),
-          // Shared with GET /api/clis so the Settings badge and the Run menu cannot disagree.
-          probeStockCliAvailability(),
+          // The same probe as GET /api/clis, so the Settings badge and the Run menu read one answer.
+          // This is the non-waiting form (a page only shows its answer), so it can be one lookup
+          // older than what Settings, which waits, shows (cli-installed-probes.ts).
+          probeStockCliAvailabilityForDisplay(),
         ]);
       const available: Record<string, boolean> = {
         ...stockAvailability,
@@ -3558,6 +3571,17 @@ export class WebServer extends EventEmitter {
       this._settingsCache = null;
     }
 
+    // Which CLIs are installed, before a session is restored or a request is served: every CLI is
+    // asked once, with one login shell for the ones not on the PATH (a second if the first failed
+    // as a whole), off the event loop, each bounded by EXEC_TIMEOUT_MS (cli-installed-probes.ts).
+    // Each installed agent's usual check (a synchronous `--version`) runs here too, so those
+    // bounds are not a bound for the whole wait.
+    // After a start-up lookup that succeeded, a CLI only the login shell knows is found by any
+    // resolver at its first ask.
+    await startCliAvailabilityLookup();
+    // stop() during that wait aborted the lookup: restore nothing and do not listen.
+    if (this._stopRequested) return;
+
     // Restore mux sessions BEFORE accepting connections
     // This prevents race conditions where clients connect before state is ready
     // CRITICAL: Skip in test mode to prevent tests from picking up user sessions
@@ -4744,6 +4768,7 @@ export class WebServer extends EventEmitter {
   }
 
   async stop(): Promise<void> {
+    this._stopRequested = true;
     getLifecycleLog().log({ event: 'server_stopped', sessionId: '*' });
     // Set stopping flag to prevent new timer creation during shutdown
     this.sse.setStopping();
@@ -4757,6 +4782,9 @@ export class WebServer extends EventEmitter {
       this._eventLoopMonitor.stop();
       this._eventLoopMonitor = null;
     }
+
+    // A login-shell lookup still running is killed, not left behind.
+    stopCliLoginShellLookups();
 
     if (this._dockerBridgeServer) {
       this._dockerBridgeServer.close();
